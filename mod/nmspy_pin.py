@@ -1,8 +1,9 @@
 """Framework pin — the ONE place that says which NMSpy build this extractor was
 verified against.
 
-NMSpy's package version IS the No Man's Sky build id (183877.0 == the Steam
-build of 2026-10-29; 181442.0 was 2026-10-05; 178994.0 was Cosmos 7.01). The generated structs inside it
+NMSpy's package version IS the No Man's Sky build id (187080.0 == the Steam
+build of 2026-11-26; 183877.0 was 2026-10-29; 181442.0 was 2026-10-05; 178994.0
+was Cosmos 7.01). The generated structs inside it
 (nmspy.data.exported_types)
 are only correct for that build, and since 2.1.0 every struct read in this mod
 goes through those generated classes — there are no hand-maintained offsets
@@ -17,15 +18,32 @@ the game", and the pin below is how we make a mismatch LOUD instead of silent:
   * build_release.py refuses to build a Full zip whose embedded Python carries a
     different nmspy than the pin.
 
+  * 2.3.2: the pin alone was not enough. "installed nmspy == pin" says nothing
+    about the game that is actually running: build 186923 (2026-11-25) moved the
+    player-state block while every install still matched the 183877 pin, the
+    gate said Ready, and the galaxy read returned another field for two weeks.
+    So the RUNNING NMS.exe's build is now checked against VERIFIED_GAME_BUILDS
+    below, and an unlisted build holds uploads exactly like a framework mismatch.
+
 Bumping after a game patch: wait for monkeyman192's matching nmspy release
-(https://pypi.org/project/nmspy/), set NMSPY_PIN to it, run the smoke tests
-against a real capture, release.
+(https://pypi.org/project/nmspy/), set NMSPY_PIN to it, add the game build to
+VERIFIED_GAME_BUILDS, run the smoke tests against a real capture, release.
 """
 
-NMSPY_PIN = "183877.0"   # 2.3.0: the Steam build of 2026-10-29 (NMS.exe FileVersion 183877)
-PYMHF_PIN = "0.2.5"      # nmspy 183877.0 requires pymhf==0.2.5
+NMSPY_PIN = "187080.0"   # 2.3.2: the Steam build of 2026-11-26 (NMS.exe FileVersion 187080)
+PYMHF_PIN = "0.2.5"      # nmspy 187080.0 requires pymhf==0.2.5
 
 PINS = {"nmspy": NMSPY_PIN, "pymhf": PYMHF_PIN}
+
+# NMS.exe builds (its FileVersion string) this release is verified to read
+# correctly with NMSPY_PIN. A build is listed only when every struct this mod
+# reads has the pinned layout on it:
+#   186923  2026-11-25  nmspy 186923 -> 187080 changed nothing this mod reads
+#   187080  2026-11-26  the pin itself
+#   187408  2026-12-02  no nmspy release yet; the four hooked functions were
+#                       compared instruction by instruction against 186923
+#                       (same code, same struct displacements)
+VERIFIED_GAME_BUILDS = ("186923", "187080", "187408")
 
 
 def installed_version(dist_name: str):
@@ -106,3 +124,86 @@ def framework_status() -> tuple:
         "framework_needs": needs,
     }
     return (not needs, detail)
+
+
+# ---- 2.3.2: which game build is actually running ---------------------------
+
+def exe_file_version(path) -> str:
+    """The FileVersion STRING of a Windows executable ('187408'), or '' when it
+    cannot be read. The string table is read on purpose: the fixed-info numbers
+    are 16-bit words, and NMS build ids passed 65535 long ago (186923 shows up
+    there as 55851)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        ver = ctypes.WinDLL("version", use_last_error=True)
+        ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        ver.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        ver.GetFileVersionInfoW.restype = wintypes.BOOL
+        ver.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                       ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+        ver.VerQueryValueW.restype = wintypes.BOOL
+        path = str(path)
+        handle = wintypes.DWORD(0)
+        size = ver.GetFileVersionInfoSizeW(path, ctypes.byref(handle))
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(path, 0, size, buf):
+            return ""
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT(0)
+        if not ver.VerQueryValueW(buf, "\\VarFileInfo\\Translation", ctypes.byref(ptr),
+                                  ctypes.byref(length)) or length.value < 4:
+            return ""
+        lang, codepage = (ctypes.c_ushort * 2).from_address(ptr.value)
+        key = f"\\StringFileInfo\\{lang:04x}{codepage:04x}\\FileVersion"
+        if not ver.VerQueryValueW(buf, key, ctypes.byref(ptr), ctypes.byref(length)) or not length.value:
+            return ""
+        return ctypes.wstring_at(ptr.value, length.value).strip("\x00").strip()
+    except Exception:
+        return ""
+
+
+def host_exe_path() -> str:
+    """Full path of the executable this Python is running inside ('' on failure).
+    Inside the game that is NMS.exe; under a test it is python.exe."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetModuleFileNameW.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+        k32.GetModuleFileNameW.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(32768)
+        n = k32.GetModuleFileNameW(None, buf, len(buf))
+        return buf.value if n else ""
+    except Exception:
+        return ""
+
+
+def running_game_build(exe_path: str = None) -> str:
+    """Build id of the running game ('187408'), or '' when this process is not
+    NMS.exe or the version cannot be read."""
+    path = host_exe_path() if exe_path is None else str(exe_path)
+    if not path or not path.replace("/", "\\").lower().endswith("\\nms.exe"):
+        return ""
+    return exe_file_version(path)
+
+
+def game_build_status(build: str = None, verified=None) -> tuple:
+    """(ok, detail) for the running game build.
+
+    ok is False ONLY for a build that was read and is not in the verified list.
+    An unreadable build ('' - not inside the game, or Windows would not say)
+    cannot be disproved, so it does not hold uploads; detail says so."""
+    build = running_game_build() if build is None else str(build or "")
+    verified = VERIFIED_GAME_BUILDS if verified is None else tuple(verified)
+    known = bool(build)
+    ok = (not known) or (build in verified)
+    return ok, {
+        "game_build": build or None,
+        "game_build_ok": ok,
+        "game_build_known": known,
+        "game_builds_verified": list(verified),
+    }

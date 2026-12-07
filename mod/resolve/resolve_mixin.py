@@ -25,7 +25,7 @@ logger = logging.getLogger("haven_extractor2")
 
 from resolve.galaxydata import GALAXY_NAMES, get_galaxy_name  # noqa: F401
 from capture.offsets import *  # noqa: F401,F403
-from payload.extraction_core import decide_galaxy, validated_system_name
+from payload.extraction_core import decide_galaxy, location_matches_system, validated_system_name
 from capture.namegen_probe import (NMS_NAMEGEN_AVAILABLE, nms_system_name,
     nms_region_name)
 
@@ -64,6 +64,28 @@ class ResolveMixin:
             return self._galaxy_in_range(raw)
         except Exception as e:
             logger.debug(f"  [GALAXY] location read failed: {e}")
+            return None
+
+    def _read_location_address(self) -> Optional[dict]:
+        """The coordinates stored beside the location's galaxy field (2.3.2).
+
+        player_state.mLocation.GalacticAddress, as the four numbers
+        location_matches_system() compares with the system being captured. They
+        prove (or disprove) that mLocation was read at the right place. None on
+        any failure."""
+        try:
+            player_state = gameData.player_state
+            if not player_state:
+                return None
+            ga = player_state.mLocation.GalacticAddress
+            return {
+                "voxel_x": self._safe_int(ga.VoxelX),
+                "voxel_y": self._safe_int(ga.VoxelY),
+                "voxel_z": self._safe_int(ga.VoxelZ),
+                "solar_system_index": self._safe_int(ga.SolarSystemIndex),
+            }
+        except Exception as e:
+            logger.debug(f"  [GALAXY] location address read failed: {e}")
             return None
 
     def _read_galaxy_from_planet_geninput(self) -> Optional[int]:
@@ -116,26 +138,32 @@ class ResolveMixin:
             logger.debug(f"  [GALAXY] sysdata read failed: {e}")
             return None
 
-    def _resolve_galaxy_index(self) -> Optional[int]:
+    def _resolve_galaxy_index(self, system_coords: Optional[dict] = None) -> Optional[int]:
         """Resolve the current galaxy index from all independent sources.
 
         Gathers candidates in trust order and lets the pure decide_galaxy() arbitrate.
         Returns the galaxy index (0..255), or None == UNKNOWN. Callers MUST NOT turn a
         None into Euclid — a galaxy-unknown system is held back from upload instead.
 
-        Fixes the long-standing 'always Euclid' bug: previously a single zeroed scratch
-        read was accepted as a definitive Euclid (0 is not None) and the authoritative
-        player-location source was never even consulted.
+        ``system_coords`` is the address of the system being captured, read from the
+        planet's discovery record (voxel_x/y/z + solar_system_index). 2.3.2: the
+        player location is trusted only when the coordinates stored beside its
+        galaxy field equal that address; otherwise it is one vote among three and
+        cannot decide alone (see decide_galaxy). Callers that have no independent
+        address (the player-state coordinate fallback) pass nothing.
         """
         candidates = [
             (self._read_galaxy_from_location(), "location"),
             (self._read_galaxy_from_planet_geninput(), "planet_geninput"),
             (self._read_galaxy_from_solar_system_direct(), "sysdata"),
         ]
-        idx, source = decide_galaxy(candidates)
+        location_proven = bool(system_coords) and location_matches_system(
+            self._read_location_address(), system_coords)
+        idx, source = decide_galaxy(candidates, trusted=("location",) if location_proven else ())
         raw_summary = ", ".join(f"{s}={v}" for v, s in candidates)
+        raw_summary += f", location_proven={location_proven}"
         if idx is None:
-            logger.info(f"  [GALAXY] UNKNOWN (no source readable) | candidates: {raw_summary}")
+            logger.info(f"  [GALAXY] UNKNOWN (sources unreadable or not in agreement) | candidates: {raw_summary}")
         else:
             logger.info(f"  [GALAXY] resolved={idx} ({get_galaxy_name(idx)}) via={source} | candidates: {raw_summary}")
         return idx
@@ -201,7 +229,7 @@ class ResolveMixin:
             # valid) but flag galaxy_unknown so the export step holds the system back rather
             # than mislabelling it Euclid. namegen needs an index, so use 0 only as a naming
             # seed when unknown (the system won't upload until the galaxy resolves anyway).
-            galaxy_idx = self._resolve_galaxy_index()
+            galaxy_idx = self._resolve_galaxy_index(decoded)
             galaxy_unknown = galaxy_idx is None
             galaxy_name = None if galaxy_unknown else get_galaxy_name(galaxy_idx)
 
@@ -371,7 +399,9 @@ class ResolveMixin:
         if not coords:
             return
         try:
-            g = self._resolve_galaxy_index()
+            # A player-state fallback's coordinates came from the location itself, so
+            # they cannot prove it; only an independently read address can.
+            g = self._resolve_galaxy_index(None if coords.get('from_fallback') else coords)
         except Exception:
             return
         if g is None:

@@ -131,44 +131,79 @@ def planet_type_label(description: Optional[str], planet_class: Optional[str] = 
     return re.sub(r'\s+', ' ', label).strip()
 
 
-def decide_galaxy(candidates: List[Tuple[Optional[int], str]]) -> Tuple[Optional[int], str]:
+def decide_galaxy(candidates: List[Tuple[Optional[int], str]],
+                  trusted: Any = ()) -> Tuple[Optional[int], str]:
     """Resolve the galaxy index from several independent candidate reads.
 
     Each candidate is ``(value, source_label)`` where ``value`` is an int read from
     memory or ``None`` if that source could not be read. ``candidates`` should be
-    ordered by trust (most authoritative first).
+    ordered by trust (most authoritative first). ``trusted`` names the sources whose
+    read was PROVEN right at read time (the player location, when the coordinates
+    stored beside its galaxy field match the system being captured).
 
     Rules:
       1. Drop candidates that failed to read (None) or are out of range (not 0..255).
-      2. If any surviving candidate is NON-zero, trust it - a non-zero value is strong
-         evidence of a real non-Euclid galaxy. Prefer the value that the most sources
-         agree on; tie-break by trust order.
-      3. If every surviving candidate is 0, return 0 (Euclid) - a *positively read* 0.
-      4. If NO candidate survived, return (None, "unknown"). The caller must treat this
-         as "galaxy unknown" and must NOT fall back to Euclid.
+      2. A trusted source decides, whatever it reads (0 is Euclid).
+      3. Otherwise a NON-zero galaxy needs two sources that agree on it.
+      4. Otherwise Euclid needs every surviving source to read 0, and at least two
+         of them.
+      5. Anything else is (None, "unknown"). The caller must treat this as "galaxy
+         unknown" and must NOT fall back to Euclid; the system is held and resolved
+         again on the next hook fire.
 
-    This kills the historical bug where a single zeroed/unpopulated read was accepted
-    as a definitive Euclid and short-circuited the more authoritative sources.
+    2.3.2: one unproven read can no longer decide. Until now any single non-zero
+    value won, so when game build 186923 moved the player-state block and the
+    location read landed on the save's start-system index, that index was uploaded
+    as the galaxy (every system for a player in Euclid, every purple system for a
+    player elsewhere). Rule 4 keeps the older lesson: a lone zero is a scratch
+    buffer that has not been filled yet, not Euclid.
     """
     valid = [(v, s) for (v, s) in candidates
              if isinstance(v, int) and not isinstance(v, bool) and GALAXY_MIN <= v <= GALAXY_MAX]
     if not valid:
         return (None, "unknown")
 
+    trusted = set(trusted or ())
+    for v, s in valid:
+        if s in trusted:
+            return (v, s)
+
     nonzero = [(v, s) for (v, s) in valid if v != 0]
     if nonzero:
         counts = Counter(v for v, _ in nonzero)
         top_val, top_count = counts.most_common(1)[0]
         if top_count > 1:
-            chosen = top_val
-        else:
-            # No agreement - take the highest-trust (first) non-zero candidate.
-            chosen = nonzero[0][0]
-        source = next(s for v, s in nonzero if v == chosen)
-        return (chosen, source)
+            return (top_val, next(s for v, s in nonzero if v == top_val))
+        return (None, "unknown")     # a single unproven non-zero read decides nothing
 
-    # All surviving candidates positively read 0 -> genuine Euclid.
-    return (0, valid[0][1])
+    if len(valid) >= 2:
+        return (0, valid[0][1])      # every source positively read 0 -> genuine Euclid
+    return (None, "unknown")
+
+
+def location_matches_system(location: Optional[Dict[str, Any]],
+                            system: Optional[Dict[str, Any]]) -> bool:
+    """True when the player-location address is the system being captured.
+
+    ``location`` and ``system`` carry voxel_x / voxel_y / voxel_z /
+    solar_system_index. The galaxy field sits in the same struct as these four
+    numbers, so when they equal the system's own address (read from a different
+    object, the planet's discovery record) the struct was read at the right place
+    and its galaxy can be trusted. Compared as the portal encoding does (12/8/12/12
+    bits) so signed and unsigned voxel forms are the same value. An all-zero
+    location proves nothing."""
+    if not location or not system:
+        return False
+    try:
+        loc = (int(location["voxel_x"]) & 0xFFF, int(location["voxel_y"]) & 0xFF,
+               int(location["voxel_z"]) & 0xFFF, int(location["solar_system_index"]) & 0xFFF)
+        sysm = (int(system["voxel_x"]) & 0xFFF, int(system["voxel_y"]) & 0xFF,
+                int(system["voxel_z"]) & 0xFFF, int(system["solar_system_index"]) & 0xFFF)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if loc == (0, 0, 0, 0):
+        return False
+    return loc == sysm
 
 
 # Optional per-planet feature flags carried through from the capture hook.

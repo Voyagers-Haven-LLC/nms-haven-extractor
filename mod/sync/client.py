@@ -15,7 +15,7 @@ from sync import tls   # 2.3.1: the Windows store plus certifi's bundle, one con
 
 logger = logging.getLogger('haven_extractor.sync')
 
-USER_AGENT_VERSION = '2.3.1'  # stamped by build_release.py alongside __version__
+USER_AGENT_VERSION = '2.3.2'  # stamped by build_release.py alongside __version__
 
 
 class SyncError(Exception):

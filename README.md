@@ -97,6 +97,8 @@ with a trailing dash and must never see a 2.x zip. Tag is bare semver, no `v`.
 
 1. Wait for the matching NMSpy release on PyPI (its version is the NMS build id).
 2. Set `NMSPY_PIN` (and `PYMHF_PIN` if needed) in `mod/nmspy_pin.py`.
+   Add the new NMS.exe build to `VERIFIED_GAME_BUILDS` in the same file: the mod
+   holds every upload while the running game is a build that list does not name.
 3. `dist\python\python.exe -m pip install --upgrade nmspy==<pin> pymhf==<pin>`,
    run the tests above with the pinned interpreter, capture one known system
    in-game and diff it against its havenmap row.

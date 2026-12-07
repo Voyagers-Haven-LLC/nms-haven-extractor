@@ -43,7 +43,8 @@ from payload.payload_mixin import PayloadMixin
 from resolve.resolve_mixin import ResolveMixin
 
 from state import ExtractorState
-from nmspy_pin import framework_status, framework_needs, embedded_python_exe, pip_upgrade_command
+from nmspy_pin import (framework_status, framework_needs, embedded_python_exe,
+                       pip_upgrade_command, game_build_status)
 from readiness import registry_names, unbound_required_hooks
 from payload.sanity import payload_sanity_problems, payload_soft_warnings
 from payload.extraction_core import (system_key, choose_system_name, validated_system_name,
@@ -56,7 +57,7 @@ from api_local.server import LocalApi
 
 logger = logging.getLogger("haven_extractor2")
 
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 
 # Required memory hooks — the readiness gate checks these against pyMHF's
 # registry after load (June 16 2026: 'Unable to find offset for
@@ -225,10 +226,26 @@ class HavenExtractor2(Mod, CaptureHooksMixin, SystemReadMixin, MemoryMixin,
         # nmspy's generated classes, so "installed nmspy == the build this mod was
         # verified against" IS correctness. A mismatch holds all uploads.
         self._framework_ok, self._framework_detail = framework_status()
+        # 2.3.2: and the game that is RUNNING must be a build this release was
+        # verified on. The pin check above cannot see a game update (build 186923
+        # moved the player-state block under an install that still matched its pin).
+        self._game_build_ok, self._game_build_detail = game_build_status()
         deps_detail = {"nms_namegen": NMS_NAMEGEN_AVAILABLE}
         deps_detail.update(self._framework_detail)
-        self.state.update(deps_ok=(NMS_NAMEGEN_AVAILABLE and self._framework_ok),
+        deps_detail.update(self._game_build_detail)
+        self.state.update(deps_ok=(NMS_NAMEGEN_AVAILABLE and self._framework_ok
+                                   and self._game_build_ok),
                           deps_detail=deps_detail)
+        if self._game_build_detail.get("game_build_known"):
+            logger.info(f"[GAME_BUILD] NMS.exe build {self._game_build_detail.get('game_build')} "
+                        f"({'verified' if self._game_build_ok else 'NOT VERIFIED'}; this release covers "
+                        f"{', '.join(self._game_build_detail.get('game_builds_verified') or [])})")
+        else:
+            logger.warning("[GAME_BUILD] could not read the running game's build; "
+                           "the build check is skipped this session")
+        if not self._game_build_ok:
+            self.events.emit("HEALTH", self._game_build_message() + " Captures are HELD, "
+                             "not uploaded.", level="error", coalesce_key="game-build")
         if not NMS_NAMEGEN_AVAILABLE:
             self.events.emit("HEALTH", "numpy/nms_namegen unavailable — procedural "
                                        "names degrade to System_<glyph>", level="error")
@@ -444,6 +461,12 @@ class HavenExtractor2(Mod, CaptureHooksMixin, SystemReadMixin, MemoryMixin,
                              f"will NOT work until the extractor is updated "
                              f"(check: {trigger}).", level="error",
                              coalesce_key="hooks-broken")
+        elif not self._game_build_ok:
+            self._status_display = "HELD: game updated"
+            self.events.emit("HEALTH",
+                             f"NOT READY — {self._game_build_message()} Uploads held "
+                             f"(check: {trigger}).", level="error",
+                             coalesce_key="game-build")
         elif not self._framework_ok:
             self._status_display = "BROKEN: framework mismatch"
             self.events.emit("HEALTH",
@@ -460,6 +483,17 @@ class HavenExtractor2(Mod, CaptureHooksMixin, SystemReadMixin, MemoryMixin,
                                  f"nmspy {self._framework_detail.get('nmspy')} == pin, "
                                  f"deps {'ok' if self.state.deps_ok else 'MISSING'} "
                                  f"(check: {trigger})")
+
+    def _game_build_message(self) -> str:
+        """One sentence for the player when the running game is a build this
+        release was not verified on."""
+        d = self._game_build_detail
+        return (f"GAME UPDATED — No Man's Sky is build {d.get('game_build')}, and Haven "
+                f"Extractor {__version__} is verified for "
+                f"{', '.join(d.get('game_builds_verified') or [])} only. A game update can "
+                f"move the data this mod reads, so nothing is sent until an extractor "
+                f"update covers the new build (restart with RUN_HAVEN_EXTRACTOR.bat to "
+                f"check for one).")
 
     def _readiness_check(self):
         """Fallback timer: if the game never reaches the mode selector while we
@@ -741,6 +775,18 @@ class HavenExtractor2(Mod, CaptureHooksMixin, SystemReadMixin, MemoryMixin,
                                  f"{entry.get('system_name') or glyph} — warp out "
                                  f"and back in to fix, it will stage automatically.",
                                  level="warning", coalesce_key=f"held-{key}")
+                continue
+            # 2.3.2 game-build hold: an unverified game build is the same risk as a
+            # mismatched framework (it is how wrong galaxies were uploaded for two
+            # weeks), so the same rule applies - nothing leaves this machine.
+            if not self._game_build_ok:
+                self.events.emit("HEALTH",
+                                 f"HELD: {entry.get('system_name') or glyph} not staged — "
+                                 f"No Man's Sky build "
+                                 f"{self._game_build_detail.get('game_build')} is not "
+                                 f"verified for this extractor. Restart via "
+                                 f"RUN_HAVEN_EXTRACTOR.bat to check for an update.",
+                                 level="error", coalesce_key="held-game-build")
                 continue
             # 2.1.0 framework hold: with a mismatched nmspy every struct read is
             # suspect, so nothing leaves this machine until the launcher fixes it.

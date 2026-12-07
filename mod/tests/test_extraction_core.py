@@ -29,7 +29,7 @@ _MOD_DIR = os.path.join(os.path.dirname(__file__), "..", "payload")
 sys.path.insert(0, os.path.abspath(_MOD_DIR))
 
 from extraction_core import (  # noqa: E402
-    decide_galaxy, build_planet_entry, build_planet_list,
+    decide_galaxy, location_matches_system, build_planet_entry, build_planet_list,
     build_system_payload, galaxy_is_known, select_captures,
 )
 
@@ -82,18 +82,15 @@ def test_decide_galaxy():
     idx, _ = decide_galaxy([(0, "location"), (0, "planet"), (0, "sysdata")])
     check("all-zero -> Euclid(0)", idx == 0, f"got {idx}")
 
-    # The historical bug shape: scratch reads 0, but an authoritative source reads the
+    # The historical bug shape: scratch reads 0, but the proven location reads the
     # real galaxy -> we must recover the non-zero galaxy, NOT report Euclid.
-    idx, src = decide_galaxy([(255, "location"), (None, "planet"), (0, "sysdata")])
-    check("nonzero recovered over zero/none -> 255", idx == 255, f"got {idx} via {src}")
+    idx, src = decide_galaxy([(255, "location"), (None, "planet"), (0, "sysdata")],
+                             trusted=("location",))
+    check("proven location recovered over zero/none -> 255", idx == 255, f"got {idx} via {src}")
 
     # No source readable -> UNKNOWN (never fabricate Euclid).
     idx, src = decide_galaxy([(None, "location"), (None, "planet"), (None, "sysdata")])
     check("all-unreadable -> UNKNOWN(None)", idx is None and src == "unknown", f"got {idx}/{src}")
-
-    # Out-of-range values dropped; the only valid one wins.
-    idx, _ = decide_galaxy([(300, "location"), (-5, "planet"), (42, "sysdata")])
-    check("out-of-range dropped -> 42", idx == 42, f"got {idx}")
 
     # Agreement beats a lone disagreeing source.
     idx, _ = decide_galaxy([(5, "location"), (5, "planet"), (9, "sysdata")])
@@ -102,6 +99,67 @@ def test_decide_galaxy():
     # bool must NOT be accepted as an int galaxy index.
     idx, src = decide_galaxy([(True, "location"), (None, "planet")])
     check("bool rejected -> UNKNOWN", idx is None, f"got {idx}/{src}")
+
+    # ---- 2.3.2: one unproven read decides nothing --------------------------------
+    # Game build 186923 moved the player-state block; the location read returned the
+    # save's start-system index. These are the three shapes prod showed.
+    # Grippa, really in Euclid: garbage 60, both scratch copies 0 -> was Leckandmeram.
+    idx, src = decide_galaxy([(60, "location"), (0, "planet"), (0, "sysdata")])
+    check("unproven lone non-zero location vs zeros -> UNKNOWN (was 60)", idx is None, f"got {idx}/{src}")
+    # Richard in Muhacksonto(15) on a purple system: garbage 65, scratch copies disagree.
+    idx, src = decide_galaxy([(65, "location"), (15, "planet"), (0, "sysdata")])
+    check("unproven location vs one other non-zero -> UNKNOWN (was 65)", idx is None, f"got {idx}/{src}")
+    # Richard on a normal system: the two scratch copies agree and outvote the garbage.
+    idx, src = decide_galaxy([(65, "location"), (15, "planet"), (15, "sysdata")])
+    check("two agreeing sources outvote an unproven location -> 15", idx == 15, f"got {idx}/{src}")
+    # An out-of-range garbage location (start index 1045) simply drops out.
+    idx, _ = decide_galaxy([(1045, "location"), (15, "planet"), (15, "sysdata")])
+    check("out-of-range location dropped, agreement -> 15", idx == 15, f"got {idx}")
+    idx, _ = decide_galaxy([(300, "location"), (-5, "planet"), (42, "sysdata")])
+    check("out-of-range dropped, the lone survivor decides nothing -> UNKNOWN", idx is None, f"got {idx}")
+
+    # A proven location decides whatever it reads...
+    idx, src = decide_galaxy([(15, "location"), (0, "planet"), (0, "sysdata")], trusted=("location",))
+    check("proven location alone -> 15", idx == 15 and src == "location", f"got {idx}/{src}")
+    idx, src = decide_galaxy([(0, "location"), (9, "planet"), (9, "sysdata")], trusted=("location",))
+    check("proven location 0 is Euclid even against two stale non-zero copies", idx == 0, f"got {idx}/{src}")
+    # ...but a trusted label whose read failed proves nothing.
+    idx, src = decide_galaxy([(None, "location"), (7, "planet"), (0, "sysdata")], trusted=("location",))
+    check("trusted but unreadable -> falls to the vote -> UNKNOWN", idx is None, f"got {idx}/{src}")
+    # Unproven location still VOTES: it plus one scratch copy is agreement.
+    idx, _ = decide_galaxy([(9, "location"), (9, "planet"), (0, "sysdata")])
+    check("unproven location + one agreeing copy -> 9", idx == 9, f"got {idx}")
+    # A lone zero is an unfilled buffer, not Euclid; two zeros are.
+    idx, _ = decide_galaxy([(0, "location"), (None, "planet"), (None, "sysdata")])
+    check("lone zero -> UNKNOWN", idx is None, f"got {idx}")
+    idx, _ = decide_galaxy([(None, "location"), (0, "planet"), (0, "sysdata")])
+    check("two zeros -> Euclid", idx == 0, f"got {idx}")
+    idx, _ = decide_galaxy([(0, "location"), (15, "planet"), (0, "sysdata")])
+    check("one non-zero against two zeros -> UNKNOWN (never guess either way)", idx is None, f"got {idx}")
+
+
+def test_location_matches_system():
+    print("location_matches_system:")
+    sysm = {"voxel_x": 1493, "voxel_y": -52, "voxel_z": 1499, "solar_system_index": 1045}
+    check("same address -> proven", location_matches_system(dict(sysm), sysm))
+    check("unsigned voxel form of the same address -> proven",
+          location_matches_system({"voxel_x": 1493, "voxel_y": 204, "voxel_z": 1499,
+                                   "solar_system_index": 1045}, sysm))
+    check("negative X/Z compare by portal bits",
+          location_matches_system({"voxel_x": 0xFFF, "voxel_y": 0, "voxel_z": 0x801, "solar_system_index": 3},
+                                  {"voxel_x": -1, "voxel_y": 0, "voxel_z": -2047, "solar_system_index": 3}))
+    check("another system in the same region -> not proven",
+          not location_matches_system({**sysm, "solar_system_index": 60}, sysm))
+    # the 186923 shape: the read lands 0x40 early, on unrelated fields
+    check("shifted read (garbage numbers) -> not proven",
+          not location_matches_system({"voxel_x": 65, "voxel_y": 0, "voxel_z": 7, "solar_system_index": 0}, sysm))
+    check("all-zero location proves nothing, even for an all-zero system",
+          not location_matches_system({"voxel_x": 0, "voxel_y": 0, "voxel_z": 0, "solar_system_index": 0},
+                                      {"voxel_x": 0, "voxel_y": 0, "voxel_z": 0, "solar_system_index": 0}))
+    check("missing location -> not proven", not location_matches_system(None, sysm))
+    check("missing system address -> not proven", not location_matches_system(dict(sysm), None))
+    check("unreadable field -> not proven",
+          not location_matches_system({"voxel_x": None, "voxel_y": 1, "voxel_z": 1, "solar_system_index": 1}, sysm))
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +467,7 @@ def main():
     print("Haven Extractor data-handling smoke test (extraction_core)")
     print("=" * 64)
     test_decide_galaxy()
+    test_location_matches_system()
     test_planet_mapping()
     test_single_system_payload()
     test_system_name_precedence()

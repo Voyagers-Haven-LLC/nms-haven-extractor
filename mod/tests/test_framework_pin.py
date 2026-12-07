@@ -65,6 +65,46 @@ def main():
             same = False
         ok &= check(f"that interpreter ({exe}) owns THIS nmspy install", same)
 
+    # ---- 2.3.2: the RUNNING game build is part of the gate ----------------------
+    pin_build = nmspy_pin.NMSPY_PIN.split(".")[0]
+    ok &= check("the pinned build is itself a verified game build",
+                pin_build in nmspy_pin.VERIFIED_GAME_BUILDS)
+    ok &= check("verified builds are plain build-id strings",
+                all(isinstance(b, str) and b.isdigit() for b in nmspy_pin.VERIFIED_GAME_BUILDS))
+    g_ok, g_detail = nmspy_pin.game_build_status(pin_build)
+    ok &= check("a verified build passes", g_ok and g_detail["game_build"] == pin_build
+                and g_detail["game_build_known"])
+    g_ok, g_detail = nmspy_pin.game_build_status("999999")
+    ok &= check("an unlisted build HOLDS (the 186923 failure: pin matched, game had moved)",
+                (not g_ok) and g_detail["game_build_ok"] is False)
+    g_ok, g_detail = nmspy_pin.game_build_status("183877")
+    ok &= check("the previous release's build is not verified by this one", not g_ok)
+    g_ok, g_detail = nmspy_pin.game_build_status("")
+    ok &= check("an unreadable build cannot be disproved: no hold, flagged unknown",
+                g_ok and g_detail["game_build"] is None and g_detail["game_build_known"] is False)
+    ok &= check("game_build_status carries the keys the health surface uses",
+                {"game_build", "game_build_ok", "game_build_known", "game_builds_verified"} <= set(g_detail))
+    ok &= check("outside the game there is no game build (host is python, not NMS.exe)",
+                nmspy_pin.running_game_build() == "")
+    ok &= check("a non-NMS path is never read as a game build",
+                nmspy_pin.running_game_build(sys.executable) == "")
+    ok &= check("an NMS.exe path that does not exist reads as unknown, not a crash",
+                nmspy_pin.running_game_build(r"C:\nowhere\Binaries\NMS.exe") == "")
+    ok &= check("exe_file_version on a missing file -> ''", nmspy_pin.exe_file_version(r"C:\nowhere\x.exe") == "")
+    import os
+    real = os.environ.get("HAVEN_TEST_NMS_EXE") or r"C:\Program Files (x86)\Steam\steamapps\common\No Man's Sky\Binaries\NMS.exe"
+    if os.path.isfile(real):
+        v = nmspy_pin.running_game_build(real)
+        ok &= check(f"a real NMS.exe reads as a 6-digit build id from the string table (got {v!r})",
+                    re.fullmatch(r"\d{6}", v) is not None)
+    else:
+        print("SKIP real NMS.exe version read (game not installed here)")
+    mod_src = (MOD2 / "haven_extractor2.py").read_text(encoding="utf-8")
+    ok &= check("the mod holds uploads on an unverified game build",
+                "if not self._game_build_ok:" in mod_src and "held-game-build" in mod_src)
+    ok &= check("deps_ok (the Ready gate + heartbeat) includes the game build",
+                "and self._game_build_ok)" in mod_src)
+
     # The launcher must read the pin AFTER the mod update and before importing pymhf.
     launcher = (MOD2 / "launcher.py").read_text(encoding="utf-8")
     i_update = launcher.index("apply_update(latest[\"patch_zip_url\"]")
